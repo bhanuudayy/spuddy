@@ -1,6 +1,11 @@
 import http from 'node:http';
+import { existsSync } from 'node:fs';
 import { URL } from 'node:url';
 import { isValidActionPlan, redactLikelySecrets } from '../src/core/validators';
+
+if (existsSync('.env')) {
+  process.loadEnvFile('.env');
+}
 
 const PORT = Number(process.env.PORT || 3001);
 const HOST = '127.0.0.1';
@@ -68,6 +73,8 @@ async function callOpenAiCompatible(params: {
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${params.apiKey}`,
+        'HTTP-Referer': 'http://127.0.0.1:5173',
+        'X-Title': 'Spuddy',
       },
       body: JSON.stringify({
         model: params.model,
