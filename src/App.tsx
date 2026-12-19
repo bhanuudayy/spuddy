@@ -3,13 +3,18 @@ import {
   AlertTriangle,
   Calendar,
   Check,
+  Clock,
   Code2,
   Copy,
   Download,
   ExternalLink,
+  GitBranch,
+  Globe,
+  MessageSquare,
   Play,
   RotateCcw,
   Settings,
+  Sparkles,
   Table2,
   Undo2,
   Workflow,
@@ -60,10 +65,39 @@ function downloadFile(filename: string, content: string, mimeType: string) {
   URL.revokeObjectURL(url);
 }
 
+function formatNum(val: string | number): string {
+  return typeof val === 'number' ? val.toLocaleString('en-IN') : String(val);
+}
+
+function getN8nNodeMeta(type: string, params: Record<string, unknown>) {
+  if (type.includes('scheduleTrigger')) {
+    return { badge: 'Trigger · Schedule', detail: 'Cron: 0 9 * * *', Icon: Clock };
+  }
+  if (type.includes('httpRequest')) {
+    return {
+      badge: 'HTTP Request',
+      detail: `${String(params.method || 'GET')} ${String(params.url || '')}`,
+      Icon: Globe,
+    };
+  }
+  if (type.includes('.if')) {
+    return { badge: 'Condition · IF', detail: 'qualified === true', Icon: GitBranch };
+  }
+  if (type.includes('slack')) {
+    return { badge: 'Slack', detail: `Channel: ${String(params.channel || '#leads')}`, Icon: MessageSquare };
+  }
+  return { badge: type.replace('n8n-nodes-base.', ''), detail: 'Configured node', Icon: Workflow };
+}
+
 export default function App() {
-  const [scenarioId, setScenarioId] = useState<string>(DEMO_SCENARIOS[0].id);
-  const [destination, setDestination] = useState<DestinationKind>(DEMO_SCENARIOS[0].destination);
-  const [sourceText, setSourceText] = useState<string>(DEMO_SCENARIOS[0].sourceText);
+  const initialScenario = (() => {
+    const param = new URLSearchParams(window.location.search).get('scenario');
+    return DEMO_SCENARIOS.find((s) => s.id === param) ?? DEMO_SCENARIOS[0];
+  })();
+
+  const [scenarioId, setScenarioId] = useState<string>(initialScenario.id);
+  const [destination, setDestination] = useState<DestinationKind>(initialScenario.destination);
+  const [sourceText, setSourceText] = useState<string>(initialScenario.sourceText);
   const [grid, setGrid] = useState<GridSnapshot>(() => structuredClone(INITIAL_SPREADSHEET_GRID));
   const [editor, setEditor] = useState<EditorSnapshot>(() => structuredClone(INITIAL_EDITOR_SNAPSHOT));
 
@@ -71,6 +105,7 @@ export default function App() {
   const [plan, setPlan] = useState<ActionPlan | null>(null);
   const [result, setResult] = useState<ExecutionResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [pasteTriggerLabel, setPasteTriggerLabel] = useState<string | null>(null);
 
   const [undoGridStack, setUndoGridStack] = useState<{ snapshot: GridSnapshot; appliedVersion: number } | null>(null);
   const [undoEditorStack, setUndoEditorStack] = useState<{ snapshot: EditorSnapshot; appliedVersion: number } | null>(null);
@@ -79,7 +114,7 @@ export default function App() {
   const [settings, setSettings] = useState<LiveSettings>({
     mode: 'demo',
     openrouterKey: '',
-    openrouterModel: 'openai/gpt-4o-mini',
+    openrouterModel: 'openrouter/free',
     customBaseUrl: '',
     customKey: '',
     customModel: '',
@@ -104,20 +139,123 @@ export default function App() {
     [settings.n8nApiKey, settings.n8nBaseUrl]
   );
 
-  const selectScenario = (id: string) => {
-    const sc = DEMO_SCENARIOS.find((s) => s.id === id);
-    if (!sc) return;
-    activeInvocationRef.current += 1;
-    abortRef.current?.abort();
-    setScenarioId(sc.id);
-    setDestination(sc.destination);
-    setSourceText(sc.sourceText);
-    if (sc.initialGrid) setGrid(structuredClone(sc.initialGrid));
-    if (sc.initialEditor) setEditor(structuredClone(sc.initialEditor));
-    setPlan(null);
-    setResult(null);
-    setErrorMsg(null);
-    setPipelineState('idle');
+  const runIntelligentPaste = useCallback(
+    async (
+      targetDest: DestinationKind,
+      targetText: string,
+      targetGrid: GridSnapshot,
+      targetEditor: EditorSnapshot,
+      viaLabel: string
+    ) => {
+      const invId = ++activeInvocationRef.current;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      setErrorMsg(null);
+      setResult(null);
+      setPlan(null);
+      setPasteTriggerLabel(viaLabel);
+      setPipelineState('thinking');
+
+      if (targetDest === 'generic') {
+        setPlan({
+          kind: 'generic_options',
+          summary: 'Destination is generic/ambiguous. Choose an explicit action.',
+          warnings: ['Spuddy never guesses silently on ambiguous destinations.'],
+          payload: {
+            message: 'Select a specific destination above to preview and apply an action:',
+            suggestedDestinations: ['spreadsheet_new', 'calendar', 'editor_error', 'n8n'],
+          },
+        });
+        setPipelineState('preview');
+        return;
+      }
+
+      if (settings.mode === 'demo') {
+        const demoPlan = buildDemoPlan(targetDest, targetText, targetGrid, targetEditor);
+        if (invId !== activeInvocationRef.current) return;
+        if (!demoPlan) {
+          setPipelineState('failed');
+          setErrorMsg(
+            'Demo mode includes deterministic fixtures for the 5 sample scenarios. Switch to Live Mode in Settings for arbitrary input, or click Reset Demo.'
+          );
+          return;
+        }
+        setPlan(demoPlan);
+        setPipelineState('preview');
+        return;
+      }
+
+      try {
+        const res = await fetch('/api/infer', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: settings.mode,
+            apiKey: settings.mode === 'openrouter' ? settings.openrouterKey : settings.customKey,
+            baseUrl: settings.mode === 'custom' ? settings.customBaseUrl : undefined,
+            model: settings.mode === 'openrouter' ? settings.openrouterModel : settings.customModel,
+            destination: targetDest,
+            sourceText: targetText,
+            contextSummary:
+              targetDest === 'spreadsheet_modify'
+                ? JSON.stringify({ headers: targetGrid.headers, rows: targetGrid.rows })
+                : targetDest === 'editor_error'
+                ? targetEditor.code
+                : undefined,
+          }),
+        });
+        if (invId !== activeInvocationRef.current) return;
+        const data = await res.json();
+        if (!res.ok) {
+          setPipelineState('failed');
+          setErrorMsg(data.error || `Inference failed (HTTP ${res.status})`);
+          return;
+        }
+        setPlan(data.plan);
+        setPipelineState('preview');
+      } catch (err) {
+        if (invId !== activeInvocationRef.current) return;
+        if (err instanceof Error && err.name === 'AbortError') return;
+        setPipelineState('failed');
+        setErrorMsg(err instanceof Error ? err.message : 'Inference request failed.');
+      }
+    },
+    [settings]
+  );
+
+  const selectScenario = useCallback(
+    (id: string, autoRun = true) => {
+      const sc = DEMO_SCENARIOS.find((s) => s.id === id);
+      if (!sc) return;
+      const freshGrid = sc.initialGrid ? structuredClone(sc.initialGrid) : structuredClone(INITIAL_SPREADSHEET_GRID);
+      const freshEditor = sc.initialEditor ? structuredClone(sc.initialEditor) : structuredClone(INITIAL_EDITOR_SNAPSHOT);
+      setScenarioId(sc.id);
+      setDestination(sc.destination);
+      setSourceText(sc.sourceText);
+      setGrid(freshGrid);
+      setEditor(freshEditor);
+      setUndoGridStack(null);
+      setUndoEditorStack(null);
+      if (autoRun) {
+        void runIntelligentPaste(sc.destination, sc.sourceText, freshGrid, freshEditor, 'One-Click Demo · Simulated ⌘⇧V');
+      } else {
+        activeInvocationRef.current += 1;
+        abortRef.current?.abort();
+        setPlan(null);
+        setResult(null);
+        setErrorMsg(null);
+        setPasteTriggerLabel(null);
+        setPipelineState('idle');
+      }
+    },
+    [runIntelligentPaste]
+  );
+
+  const resetAllDemo = () => {
+    selectScenario(DEMO_SCENARIOS[0].id, true);
   };
 
   const cancelAction = useCallback(() => {
@@ -127,88 +265,23 @@ export default function App() {
     setResult({ status: 'cancelled', details: 'Action cancelled by user.' });
   }, []);
 
-  const triggerIntelligentPaste = useCallback(async () => {
-    const invId = ++activeInvocationRef.current;
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    setErrorMsg(null);
-    setResult(null);
-    setPlan(null);
-    setPipelineState('thinking');
-
-    if (destination === 'generic') {
-      setPlan({
-        kind: 'generic_options',
-        summary: 'Destination is generic/ambiguous. Choose an explicit action.',
-        warnings: ['Spuddy never guesses silently on ambiguous destinations.'],
-        payload: {
-          message: 'Select a specific destination above to preview and apply an action:',
-          suggestedDestinations: ['spreadsheet_new', 'calendar', 'editor_error', 'n8n'],
-        },
-      });
-      setPipelineState('preview');
-      return;
-    }
-
-    if (settings.mode === 'demo') {
-      const demoPlan = buildDemoPlan(destination, sourceText, grid, editor);
-      if (invId !== activeInvocationRef.current) return;
-      if (!demoPlan) {
-        setPipelineState('failed');
-        setErrorMsg(
-          'Demo mode only includes deterministic fixtures for the 5 sample scenarios. Switch to Live Mode in Settings for arbitrary input.'
-        );
-        return;
-      }
-      setPlan(demoPlan);
-      setPipelineState('preview');
-      return;
-    }
-
-    try {
-      const res = await fetch('/api/infer', {
-        method: 'POST',
-        signal: controller.signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: settings.mode,
-          apiKey: settings.mode === 'openrouter' ? settings.openrouterKey : settings.customKey,
-          baseUrl: settings.mode === 'custom' ? settings.customBaseUrl : undefined,
-          model: settings.mode === 'openrouter' ? settings.openrouterModel : settings.customModel,
-          destination,
-          sourceText,
-          contextSummary:
-            destination === 'spreadsheet_modify'
-              ? JSON.stringify({ headers: grid.headers, rows: grid.rows })
-              : destination === 'editor_error'
-              ? editor.code
-              : undefined,
-        }),
-      });
-      if (invId !== activeInvocationRef.current) return;
-      const data = await res.json();
-      if (!res.ok) {
-        setPipelineState('failed');
-        setErrorMsg(data.error || `Inference failed (HTTP ${res.status})`);
-        return;
-      }
-      setPlan(data.plan);
-      setPipelineState('preview');
-    } catch (err) {
-      if (invId !== activeInvocationRef.current) return;
-      if (err instanceof Error && err.name === 'AbortError') return;
-      setPipelineState('failed');
-      setErrorMsg(err instanceof Error ? err.message : 'Inference request failed.');
-    }
-  }, [destination, editor, grid, settings, sourceText]);
+  // Auto-run initial scenario on mount so first load immediately showcases Spuddy
+  useEffect(() => {
+    void runIntelligentPaste(
+      initialScenario.destination,
+      initialScenario.sourceText,
+      INITIAL_SPREADSHEET_GRID,
+      INITIAL_EDITOR_SNAPSHOT,
+      'Demo Ready · Simulated ⌘⇧V'
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'v') {
         e.preventDefault();
-        triggerIntelligentPaste();
+        void runIntelligentPaste(destination, sourceText, grid, editor, 'Simulated Intelligent Paste (⌘⇧V)');
       } else if (e.key === 'Escape' && (pipelineState === 'thinking' || pipelineState === 'preview')) {
         e.preventDefault();
         cancelAction();
@@ -216,12 +289,17 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [cancelAction, pipelineState, triggerIntelligentPaste]);
+  }, [cancelAction, destination, editor, grid, pipelineState, runIntelligentPaste, sourceText]);
 
   const copyToClipboard = async (text: string, label: string) => {
-    await navigator.clipboard.writeText(text);
-    setPipelineState('completed');
-    setResult({ status: 'copied', details: `Copied ${label} to clipboard.` });
+    try {
+      await navigator.clipboard.writeText(text);
+      setPipelineState('completed');
+      setResult({ status: 'copied', details: `Copied ${label} to clipboard.` });
+    } catch {
+      setPipelineState('failed');
+      setErrorMsg('Clipboard write permission denied by browser. Use Export instead.');
+    }
   };
 
   const applySpreadsheetPatch = () => {
@@ -363,7 +441,7 @@ export default function App() {
   };
 
   return (
-    <div style={{ maxWidth: 1180, margin: '0 auto', padding: '20px 24px 48px' }}>
+    <div style={{ maxWidth: 1200, margin: '0 auto', padding: '20px 24px 48px' }}>
       {/* Header */}
       <header
         style={{
@@ -377,16 +455,16 @@ export default function App() {
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <SpuddyLogo size={32} />
+          <SpuddyLogo size={34} />
           <div>
-            <div style={{ fontWeight: 600, fontSize: 17, letterSpacing: '-0.01em' }}>Spuddy</div>
+            <div style={{ fontWeight: 600, fontSize: 17, letterSpacing: '-0.02em' }}>Spuddy</div>
             <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
               Copy what you have. Paste what you need.
             </div>
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <span
             style={{
               fontSize: 12,
@@ -398,8 +476,25 @@ export default function App() {
               border: '1px solid var(--border)',
             }}
           >
-            {settings.mode === 'demo' ? 'Demo Mode (Offline Fixtures)' : `Live: ${settings.mode}`}
+            {settings.mode === 'demo' ? 'Demo Mode (Zero Credentials)' : `Live: ${settings.mode}`}
           </span>
+          <button
+            type="button"
+            onClick={resetAllDemo}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '6px 11px',
+              borderRadius: 8,
+              border: '1px solid var(--border)',
+              background: 'var(--surface)',
+              fontSize: 13,
+              color: 'var(--text-muted)',
+            }}
+          >
+            <RotateCcw size={13} /> Reset Demo
+          </button>
           <button
             type="button"
             onClick={() => setShowSettings((v) => !v)}
@@ -412,6 +507,7 @@ export default function App() {
               border: '1px solid var(--border-strong)',
               background: 'var(--surface)',
               fontSize: 13,
+              fontWeight: 500,
             }}
           >
             <Settings size={14} /> Settings
@@ -419,7 +515,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* Scenario Switcher */}
+      {/* One-Click Scenario Switcher */}
       <nav
         aria-label="Demo scenarios"
         style={{
@@ -428,6 +524,7 @@ export default function App() {
           padding: '14px 0',
           overflowX: 'auto',
           borderBottom: '1px solid var(--border)',
+          alignItems: 'center',
         }}
       >
         {DEMO_SCENARIOS.map((sc) => {
@@ -436,7 +533,7 @@ export default function App() {
             <button
               key={sc.id}
               type="button"
-              onClick={() => selectScenario(sc.id)}
+              onClick={() => selectScenario(sc.id, true)}
               style={{
                 padding: '7px 12px',
                 borderRadius: 8,
@@ -458,24 +555,22 @@ export default function App() {
       <main
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))',
           gap: 20,
           marginTop: 20,
         }}
       >
         {/* Left Pane: Input & Destination Context */}
         <section
+          className="spuddy-card"
           style={{
-            background: 'var(--surface)',
-            border: '1px solid var(--border)',
-            borderRadius: 'var(--radius)',
             padding: 18,
             display: 'flex',
             flexDirection: 'column',
             gap: 14,
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <label htmlFor="dest-select" style={{ fontSize: 13, fontWeight: 600 }}>
               Destination Context
             </label>
@@ -502,9 +597,11 @@ export default function App() {
             id="dest-select"
             value={destination}
             onChange={(e) => {
-              setDestination(e.target.value as DestinationKind);
+              const nextDest = e.target.value as DestinationKind;
+              setDestination(nextDest);
               setPlan(null);
               setResult(null);
+              setErrorMsg(null);
               setPipelineState('idle');
             }}
             style={{
@@ -529,7 +626,7 @@ export default function App() {
             </label>
             <textarea
               id="clipboard-input"
-              rows={5}
+              rows={4}
               value={sourceText}
               onChange={(e) => setSourceText(e.target.value)}
               className="mono"
@@ -549,7 +646,7 @@ export default function App() {
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
                 <span style={{ fontSize: 13, fontWeight: 600 }}>
-                  Target Grid ({grid.sheetId} · v{grid.version})
+                  Current Target Grid ({grid.sheetId} · v{grid.version})
                 </span>
                 {undoGridStack && (
                   <button
@@ -591,11 +688,24 @@ export default function App() {
                               padding: '6px 8px',
                               borderBottom: '1px solid var(--border)',
                               color: cell.formula ? 'var(--text-muted)' : 'var(--text)',
+                              fontVariantNumeric: 'tabular-nums',
                             }}
                             title={cell.formula ? `Formula: ${cell.formula}` : undefined}
                           >
-                            {cell.value}
-                            {cell.formula && <span style={{ fontSize: 10, marginLeft: 4 }}>fx</span>}
+                            {formatNum(cell.value)}
+                            {cell.formula && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  marginLeft: 4,
+                                  padding: '1px 4px',
+                                  borderRadius: 4,
+                                  background: 'var(--surface-muted)',
+                                }}
+                              >
+                                fx
+                              </span>
+                            )}
                           </td>
                         ))}
                       </tr>
@@ -648,10 +758,12 @@ export default function App() {
             </div>
           )}
 
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 'auto' }}>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 'auto', paddingTop: 4 }}>
             <button
               type="button"
-              onClick={triggerIntelligentPaste}
+              onClick={() =>
+                void runIntelligentPaste(destination, sourceText, grid, editor, 'Simulated Intelligent Paste (⌘⇧V)')
+              }
               disabled={pipelineState === 'thinking' || pipelineState === 'executing'}
               style={{
                 display: 'inline-flex',
@@ -686,40 +798,40 @@ export default function App() {
                 <X size={14} /> Cancel (Esc)
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => selectScenario(scenarioId)}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 6,
-                padding: '9px 12px',
-                borderRadius: 8,
-                border: '1px solid var(--border)',
-                background: 'var(--surface)',
-                fontSize: 13,
-                color: 'var(--text-muted)',
-              }}
-            >
-              <RotateCcw size={14} /> Reset
-            </button>
           </div>
         </section>
 
         {/* Right Pane: Action Preview & Execution */}
         <section
+          className="spuddy-card"
           style={{
-            background: 'var(--surface)',
-            border: '1px solid var(--border)',
-            borderRadius: 'var(--radius)',
             padding: 18,
             display: 'flex',
             flexDirection: 'column',
             gap: 14,
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: 13, fontWeight: 600 }}>Action Preview & Output</span>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 13, fontWeight: 600 }}>Action Preview & Output</span>
+              {pasteTriggerLabel && (
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    fontSize: 11,
+                    padding: '2px 8px',
+                    borderRadius: 999,
+                    background: 'var(--surface-muted)',
+                    color: 'var(--text-muted)',
+                    border: '1px solid var(--border)',
+                  }}
+                >
+                  <Sparkles size={11} /> {pasteTriggerLabel}
+                </span>
+              )}
+            </div>
             <span
               style={{
                 fontSize: 11,
@@ -737,6 +849,7 @@ export default function App() {
           {errorMsg && (
             <div
               role="alert"
+              className="spuddy-fade-in"
               style={{
                 padding: 12,
                 borderRadius: 8,
@@ -755,6 +868,7 @@ export default function App() {
 
           {result && (
             <div
+              className="spuddy-fade-in"
               style={{
                 padding: 12,
                 borderRadius: 8,
@@ -785,12 +899,12 @@ export default function App() {
 
           {!plan && !errorMsg && (
             <div style={{ color: 'var(--text-muted)', fontSize: 13, padding: '32px 0', textAlign: 'center' }}>
-              Press <strong>Trigger Paste (⌘⇧V)</strong> to inspect the proposed action before any side effect.
+              Press <strong>⌘⇧V</strong> (or click <strong>Trigger Paste</strong>) to inspect the proposed action before any side effect.
             </div>
           )}
 
           {plan && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div key={plan.kind + plan.summary} className="spuddy-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div style={{ fontSize: 13, fontWeight: 500 }}>{plan.summary}</div>
 
               {plan.warnings.length > 0 && (
@@ -810,124 +924,206 @@ export default function App() {
               )}
 
               {/* 1. Spreadsheet Rows */}
-              {plan.kind === 'spreadsheet_rows' && (
-                <>
-                  <div style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: 8 }}>
-                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-                      <thead>
-                        <tr style={{ background: 'var(--surface-muted)' }}>
-                          {plan.payload.headers.map((h) => (
-                            <th key={h} style={{ textAlign: 'left', padding: '6px 8px', borderBottom: '1px solid var(--border)' }}>
-                              {h}
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {plan.payload.rows.map((row, ri) => (
-                          <tr key={ri}>
-                            {row.map((cell, ci) => (
-                              <td key={ci} style={{ padding: '6px 8px', borderBottom: '1px solid var(--border)' }}>
-                                {cell}
-                              </td>
+              {plan.kind === 'spreadsheet_rows' && (() => {
+                const totalAmount = plan.payload.rows.reduce((acc, r) => acc + Number(r[5] || 0), 0);
+                return (
+                  <>
+                    <div style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: 8 }}>
+                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                        <thead>
+                          <tr style={{ background: 'var(--surface-muted)' }}>
+                            {plan.payload.headers.map((h) => (
+                              <th key={h} style={{ textAlign: 'left', padding: '7px 8px', borderBottom: '1px solid var(--border)' }}>
+                                {h}
+                              </th>
                             ))}
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    <button
-                      type="button"
-                      onClick={() => copyToClipboard(plan.payload.tsv, 'TSV')}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        padding: '7px 12px',
-                        borderRadius: 8,
-                        border: 'none',
-                        background: 'var(--accent)',
-                        color: 'var(--accent-fg)',
-                        fontSize: 12.5,
-                      }}
-                    >
-                      <Copy size={13} /> Copy TSV
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        downloadFile('spuddy-export.csv', plan.payload.csv, 'text/csv');
-                        setPipelineState('completed');
-                        setResult({ status: 'exported', details: 'Downloaded spuddy-export.csv.' });
-                      }}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        padding: '7px 12px',
-                        borderRadius: 8,
-                        border: '1px solid var(--border-strong)',
-                        background: 'var(--surface)',
-                        fontSize: 12.5,
-                      }}
-                    >
-                      <Download size={13} /> Export CSV
-                    </button>
-                  </div>
-                </>
-              )}
-
-              {/* 2. Spreadsheet Patch */}
-              {plan.kind === 'spreadsheet_patch' && (
-                <>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {plan.payload.patches.map((p, i) => (
-                      <div
-                        key={i}
+                        </thead>
+                        <tbody>
+                          {plan.payload.rows.map((row, ri) => (
+                            <tr key={ri}>
+                              {row.map((cell, ci) => (
+                                <td
+                                  key={ci}
+                                  style={{
+                                    padding: '7px 8px',
+                                    borderBottom: '1px solid var(--border)',
+                                    fontVariantNumeric: 'tabular-nums',
+                                    fontWeight: ci === 5 ? 600 : 400,
+                                  }}
+                                >
+                                  {formatNum(cell)}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                        <tfoot>
+                          <tr style={{ background: 'var(--surface-muted)' }}>
+                            <td colSpan={5} style={{ padding: '6px 8px', fontWeight: 600, textAlign: 'right' }}>
+                              Calculated Total
+                            </td>
+                            <td style={{ padding: '6px 8px', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+                              {formatNum(totalAmount)}
+                            </td>
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => void copyToClipboard(plan.payload.tsv, 'TSV')}
                         style={{
-                          padding: '7px 10px',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          padding: '7px 12px',
                           borderRadius: 8,
-                          border: '1px solid var(--border)',
-                          fontSize: 12,
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          gap: 8,
+                          border: 'none',
+                          background: 'var(--accent)',
+                          color: 'var(--accent-fg)',
+                          fontSize: 12.5,
                         }}
                       >
-                        <span>
-                          <strong>
-                            Row {p.rowIndex + 1} · {p.columnName}
-                          </strong>{' '}
-                          ({p.reason})
-                        </span>
-                        <span className="mono">
-                          {p.expectedOldValue} → <strong>{p.newValue}</strong>
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button
-                      type="button"
-                      onClick={applySpreadsheetPatch}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        padding: '7px 12px',
-                        borderRadius: 8,
-                        border: 'none',
-                        background: 'var(--accent)',
-                        color: 'var(--accent-fg)',
-                        fontSize: 12.5,
-                      }}
-                    >
-                      <Table2 size={13} /> Apply Patch to Grid
-                    </button>
-                  </div>
-                </>
-              )}
+                        <Copy size={13} /> Copy TSV
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          downloadFile('spuddy-export.csv', plan.payload.csv, 'text/csv');
+                          setPipelineState('completed');
+                          setResult({ status: 'exported', details: 'Downloaded spuddy-export.csv.' });
+                        }}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          padding: '7px 12px',
+                          borderRadius: 8,
+                          border: '1px solid var(--border-strong)',
+                          background: 'var(--surface)',
+                          fontSize: 12.5,
+                        }}
+                      >
+                        <Download size={13} /> Export CSV
+                      </button>
+                    </div>
+                  </>
+                );
+              })()}
+
+              {/* 2. Spreadsheet Patch (Before & After Comparison Grid) */}
+              {plan.kind === 'spreadsheet_patch' && (() => {
+                const patchMap = new Map(
+                  plan.payload.patches.map((p) => [`${p.rowIndex}:${p.colIndex}`, p])
+                );
+                const oldTotal = grid.rows.reduce((acc, r) => acc + Number(r[5]?.value || 0), 0);
+                const newTotal = plan.payload.previewRows.reduce((acc, r) => acc + Number(r[5]?.value || 0), 0);
+
+                return (
+                  <>
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                      Before → After comparison ({plan.payload.patches.length} direct edits, formula cells recalculated):
+                    </div>
+                    <div style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: 8 }}>
+                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                        <thead>
+                          <tr style={{ background: 'var(--surface-muted)' }}>
+                            {grid.headers.map((h) => (
+                              <th key={h} style={{ textAlign: 'left', padding: '7px 8px', borderBottom: '1px solid var(--border)' }}>
+                                {h}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {plan.payload.previewRows.map((row, ri) => (
+                            <tr key={ri}>
+                              {row.map((cell, ci) => {
+                                const patch = patchMap.get(`${ri}:${ci}`);
+                                const oldCell = grid.rows[ri]?.[ci];
+                                const formulaChanged =
+                                  Boolean(cell.formula) && oldCell && String(oldCell.value) !== String(cell.value);
+                                const isChanged = Boolean(patch) || formulaChanged;
+
+                                return (
+                                  <td
+                                    key={ci}
+                                    style={{
+                                      padding: '7px 8px',
+                                      borderBottom: '1px solid var(--border)',
+                                      background: isChanged ? 'var(--diff-add-bg)' : undefined,
+                                      fontVariantNumeric: 'tabular-nums',
+                                    }}
+                                    title={patch ? patch.reason : cell.formula ? `Preserved formula: ${cell.formula}` : undefined}
+                                  >
+                                    {isChanged && oldCell ? (
+                                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                                        <span style={{ textDecoration: 'line-through', color: 'var(--text-muted)' }}>
+                                          {formatNum(oldCell.value)}
+                                        </span>
+                                        <span>→</span>
+                                        <strong style={{ color: 'var(--diff-add-text)' }}>{formatNum(cell.value)}</strong>
+                                        {cell.formula && (
+                                          <span style={{ fontSize: 10, padding: '0 4px', borderRadius: 4, border: '1px solid var(--diff-add-border)' }}>
+                                            fx
+                                          </span>
+                                        )}
+                                      </span>
+                                    ) : (
+                                      <span>{formatNum(cell.value)}</span>
+                                    )}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))}
+                        </tbody>
+                        <tfoot>
+                          <tr style={{ background: 'var(--surface-muted)' }}>
+                            <td colSpan={5} style={{ padding: '6px 8px', fontWeight: 600, textAlign: 'right' }}>
+                              Grand Total
+                            </td>
+                            <td style={{ padding: '6px 8px', fontVariantNumeric: 'tabular-nums' }}>
+                              {oldTotal !== newTotal ? (
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                  <span style={{ textDecoration: 'line-through', color: 'var(--text-muted)' }}>
+                                    {formatNum(oldTotal)}
+                                  </span>
+                                  <span>→</span>
+                                  <strong style={{ color: 'var(--diff-add-text)' }}>{formatNum(newTotal)}</strong>
+                                </span>
+                              ) : (
+                                <strong>{formatNum(newTotal)}</strong>
+                              )}
+                            </td>
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button
+                        type="button"
+                        onClick={applySpreadsheetPatch}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          padding: '7px 12px',
+                          borderRadius: 8,
+                          border: 'none',
+                          background: 'var(--accent)',
+                          color: 'var(--accent-fg)',
+                          fontSize: 12.5,
+                        }}
+                      >
+                        <Table2 size={13} /> Apply Patch to Grid
+                      </button>
+                    </div>
+                  </>
+                );
+              })()}
 
               {/* 3. Calendar Event */}
               {plan.kind === 'calendar_event' && (
@@ -1052,7 +1248,7 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => copyToClipboard(plan.payload.suggestedCode, 'suggested fix')}
+                      onClick={() => void copyToClipboard(plan.payload.suggestedCode, 'suggested fix')}
                       style={{
                         display: 'inline-flex',
                         alignItems: 'center',
@@ -1070,27 +1266,66 @@ export default function App() {
                 </>
               )}
 
-              {/* 5. n8n Workflow */}
+              {/* 5. n8n Workflow (Visually Connected Nodes Canvas) */}
               {plan.kind === 'n8n_workflow' && (
                 <>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                    {plan.payload.nodes.map((node, idx) => (
-                      <div key={node.id} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <div
-                          style={{
-                            padding: '6px 10px',
-                            borderRadius: 8,
-                            border: '1px solid var(--border-strong)',
-                            background: 'var(--surface-muted)',
-                            fontSize: 12,
-                          }}
-                        >
-                          <div style={{ fontWeight: 600 }}>{node.name}</div>
-                          <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{node.type}</div>
-                        </div>
-                        {idx < plan.payload.nodes.length - 1 && <span style={{ color: 'var(--text-muted)' }}>→</span>}
-                      </div>
-                    ))}
+                  <div
+                    className="n8n-canvas"
+                    style={{
+                      padding: 16,
+                      borderRadius: 10,
+                      border: '1px solid var(--border)',
+                      overflowX: 'auto',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', minWidth: 'max-content' }}>
+                      {plan.payload.nodes.map((node, idx) => {
+                        const { badge, detail, Icon } = getN8nNodeMeta(node.type, node.parameters);
+                        return (
+                          <div key={node.id} style={{ display: 'flex', alignItems: 'center' }}>
+                            <div
+                              style={{
+                                width: 170,
+                                padding: '10px 12px',
+                                borderRadius: 9,
+                                border: '1px solid var(--border-strong)',
+                                background: 'var(--surface)',
+                                boxShadow: 'var(--shadow-sm)',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 4,
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10.5, color: 'var(--text-muted)' }}>
+                                <Icon size={12} />
+                                <span>{badge}</span>
+                              </div>
+                              <div style={{ fontWeight: 600, fontSize: 12.5, lineHeight: 1.3 }}>{node.name}</div>
+                              <div
+                                className="mono"
+                                style={{
+                                  fontSize: 10.5,
+                                  color: 'var(--text-muted)',
+                                  whiteSpace: 'nowrap',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                }}
+                                title={detail}
+                              >
+                                {detail}
+                              </div>
+                            </div>
+                            {idx < plan.payload.nodes.length - 1 && (
+                              <svg width="36" height="24" viewBox="0 0 36 24" aria-hidden="true" style={{ flexShrink: 0 }}>
+                                <circle cx="4" cy="12" r="2.5" fill="#71717a" />
+                                <line x1="6" y1="12" x2="29" y2="12" stroke="#71717a" strokeWidth="1.6" />
+                                <path d="M25 8L31 12L25 16" fill="none" stroke="#71717a" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+                              </svg>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <button
@@ -1182,16 +1417,15 @@ export default function App() {
           }}
         >
           <div
+            className="spuddy-card"
             style={{
-              background: 'var(--surface)',
-              borderRadius: 'var(--radius)',
-              border: '1px solid var(--border)',
               width: '100%',
               maxWidth: 480,
               padding: 20,
               display: 'flex',
               flexDirection: 'column',
               gap: 12,
+              boxShadow: 'var(--shadow-md)',
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -1205,7 +1439,7 @@ export default function App() {
               </button>
             </div>
             <p style={{ margin: 0, fontSize: 12, color: 'var(--text-muted)' }}>
-              Keys are kept in session memory only (never persisted to localStorage).
+              Keys are kept in session memory only (never persisted to localStorage). Server also reads `.env`.
             </p>
 
             <label style={{ fontSize: 12.5, fontWeight: 600 }}>
@@ -1225,21 +1459,21 @@ export default function App() {
               <>
                 <input
                   type="password"
-                  placeholder="OpenRouter API Key (or set OPENROUTER_API_KEY in .env)"
+                  placeholder="OpenRouter API Key (optional if set in .env)"
                   value={settings.openrouterKey}
                   onChange={(e) => setSettings({ ...settings, openrouterKey: e.target.value })}
                   style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border-strong)', fontSize: 12.5 }}
                 />
                 <input
                   type="text"
-                  placeholder="Model (e.g. openai/gpt-4o-mini)"
+                  placeholder="Model (e.g. openrouter/free)"
                   value={settings.openrouterModel}
                   onChange={(e) => setSettings({ ...settings, openrouterModel: e.target.value })}
                   style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border-strong)', fontSize: 12.5 }}
                 />
                 <button
                   type="button"
-                  onClick={() => testConnection('openrouter')}
+                  onClick={() => void testConnection('openrouter')}
                   style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--surface)', fontSize: 12 }}
                 >
                   Test OpenRouter Connection
@@ -1272,7 +1506,7 @@ export default function App() {
                 />
                 <button
                   type="button"
-                  onClick={() => testConnection('custom')}
+                  onClick={() => void testConnection('custom')}
                   style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--surface)', fontSize: 12 }}
                 >
                   Test Custom Connection
@@ -1291,14 +1525,14 @@ export default function App() {
             />
             <input
               type="password"
-              placeholder="n8n API Key (or set N8N_API_KEY in .env)"
+              placeholder="n8n API Key (optional if set in .env)"
               value={settings.n8nApiKey}
               onChange={(e) => setSettings({ ...settings, n8nApiKey: e.target.value })}
               style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border-strong)', fontSize: 12.5 }}
             />
             <button
               type="button"
-              onClick={() => testConnection('n8n')}
+              onClick={() => void testConnection('n8n')}
               style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--surface)', fontSize: 12 }}
             >
               Test n8n Connection
